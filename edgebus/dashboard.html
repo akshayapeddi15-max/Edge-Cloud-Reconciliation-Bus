@@ -1,0 +1,120 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edge-to-Cloud Event Bus</title>
+<style>
+:root{color-scheme:light dark}
+body{font-family:system-ui,sans-serif;max-width:960px;margin:auto;padding:16px}
+button{padding:8px 14px;margin:0 6px 8px 0;cursor:pointer}
+#cards{display:flex;flex-wrap:wrap;gap:10px}
+.card{border:1px solid #8886;border-radius:8px;padding:10px 16px;min-width:95px}
+.card b{display:block;font-size:26px}
+.wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{border-bottom:1px solid #8884;padding:6px;text-align:left}
+label{display:inline-block;margin:0 10px 10px 0}input,select{display:block;padding:6px}
+</style>
+<h1>Edge-to-Cloud Event Bus</h1>
+<p id="info">Loading…</p>
+<button data-kind="valid">Send 20 events</button>
+<button data-kind="duplicate">Send duplicate</button>
+<button data-kind="stale">Send out-of-order</button>
+<button data-kind="delayed">Send delayed</button>
+<button data-kind="bad">Send malformed</button>
+<button id="toggle">Pause worker</button>
+<p id="msg"></p>
+<div id="cards"></div>
+<h2>Send your own event</h2>
+<form id="form">
+<label>Device ID <input name="device" value="edge-1"></label>
+<label>Type <select name="type"><option>telemetry</option><option>heartbeat</option><option>alert</option></select></label>
+<label><span id="l1"></span> <input name="f1"></label>
+<label id="w2"><span id="l2"></span> <input name="f2"></label>
+<label>Sequence <input name="sequence" placeholder="auto"></label>
+<label>Event ID <input name="id" placeholder="auto"></label>
+<label>Age in seconds <input name="age" type="number" min="0" max="86400" value="0"></label>
+<button>Send event</button>
+</form>
+<pre id="reply" style="white-space:pre-wrap"></pre>
+<h2>Recent outcomes</h2>
+<div class="wrap"><table id="outcomes"></table></div>
+<h2>Device state</h2>
+<div class="wrap"><table id="state"></table></div>
+<script>
+const $ = s => document.querySelector(s);
+let seq = Date.now();
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2);
+const make = (n, age = 0, device = "edge-" + n % 3) => ({
+  schema_version: "2.0", site: "site-a", event_id: uid(),
+  device_id: device, event_type: "telemetry", sequence: ++seq,
+  occurred_at: new Date(Date.now() - age).toISOString(),
+  payload: {temperature: Math.round(200 + Math.random() * 200) / 10, humidity: 50}
+});
+const post = e => fetch("/events", {method: "POST", body: JSON.stringify(e)});
+const actions = {
+  valid: async () => { for (let i = 0; i < 20; i++) await post(make(i)); },
+  duplicate: async () => { const e = make(0); await post(e); await post(e); },
+  stale: async () => {
+    const older = make(0), newer = make(0);
+    await post(newer); await new Promise(r => setTimeout(r, 500)); await post(older);
+  },
+  delayed: () => post(make(0, 300000, "edge-late")),
+  bad: () => post({...make(0), payload: {}})
+};
+document.querySelectorAll("[data-kind]").forEach(b => b.onclick = async () => {
+  try { await actions[b.dataset.kind](); $("#msg").textContent = "Sent: " + b.textContent.slice(5); }
+  catch { $("#msg").textContent = "Could not reach the server."; }
+});
+$("#toggle").onclick = async () => { await fetch("/toggle", {method: "POST"}); refresh(); };
+function table(el, cols, rows) {
+  el.replaceChildren();
+  [cols, ...rows.map(r => cols.map(c => r[c]))].forEach((values, i) => {
+    const tr = el.insertRow();
+    values.forEach(v => tr.appendChild(document.createElement(i ? "td" : "th")).textContent = v);
+  });
+}
+async function refresh() {
+  try {
+    const get = async u => (await fetch(u)).json();
+    const [s, o, st] = await Promise.all(["/stats", "/outcomes", "/state"].map(get));
+    const counts = {Applied: s.outcomes.APPLIED || 0, Stale: s.outcomes.STALE || 0,
+      Failed: s.outcomes.FAILED || 0, Duplicates: s.duplicates, Delayed: s.delayed,
+      Rejected: s.rejected, Queued: s.queued, "Dead-lettered": s.dead_lettered};
+    $("#cards").replaceChildren(...Object.entries(counts).map(([name, n]) => {
+      const d = document.createElement("div"), b = document.createElement("b");
+      d.className = "card"; b.textContent = n; d.append(b, name); return d;
+    }));
+    table($("#outcomes"), ["device_id", "event_type", "sequence", "status", "delayed", "duplicates"], o.slice(0, 20));
+    table($("#state"), ["device_id", "event_type", "last_seq", "data"], st);
+    $("#toggle").textContent = s.paused ? "Resume worker" : "Pause worker";
+    $("#info").textContent = s.paused ? "Worker paused: new events wait in the queue." : "Worker running.";
+  } catch { $("#info").textContent = "Server not reachable."; }
+}
+const FIELDS = {telemetry: [["temperature", 28.5], ["humidity", 55]],
+  heartbeat: [["status", "ok"]], alert: [["code", "OVERHEAT"], ["severity", 3]]};
+const f = $("#form").elements;
+function setFields() {
+  const [a, b] = FIELDS[f.type.value];
+  $("#l1").textContent = a[0]; f.f1.value = a[1];
+  $("#w2").hidden = !b;
+  if (b) { $("#l2").textContent = b[0]; f.f2.value = b[1]; }
+}
+f.type.onchange = setFields; setFields();
+const num = v => v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : v;
+$("#form").onsubmit = async ev => {
+  ev.preventDefault();
+  const payload = {};
+  FIELDS[f.type.value].forEach(([name, sample], i) => {
+    const v = f["f" + (i + 1)].value;
+    payload[name] = typeof sample === "number" ? num(v) : v;
+  });
+  const event = {schema_version: "2.0", site: "site-a",
+    event_id: f.id.value || uid(), device_id: f.device.value,
+    event_type: f.type.value, sequence: f.sequence.value ? num(f.sequence.value) : ++seq,
+    occurred_at: new Date(Date.now() - f.age.value * 1000).toISOString(), payload};
+  try {
+    const res = await post(event);
+    $("#reply").textContent = res.status + " " + await res.text() +
+      "\nSent: " + JSON.stringify(event);
+  } catch { $("#reply").textContent = "Could not reach the server."; }
+};
+refresh(); setInterval(refresh, 1000);
+</script>

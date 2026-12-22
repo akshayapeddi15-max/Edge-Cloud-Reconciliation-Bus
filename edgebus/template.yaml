@@ -1,0 +1,80 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  KeyName: {Type: "AWS::EC2::KeyPair::KeyName"}
+  MyIp: {Type: String, Description: "Your public IP followed by /32"}
+  InstanceType: {Type: String, Default: t3.micro}
+  Ami:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+Resources:
+  Dlq:
+    Type: AWS::SQS::Queue
+    Properties: {QueueName: bus-events-dlq}
+  Queue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: bus-events
+      RedrivePolicy: {deadLetterTargetArn: !GetAtt Dlq.Arn, maxReceiveCount: 10}
+  Outcomes:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: bus-outcomes
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: event_id, AttributeType: S}]
+      KeySchema: [{AttributeName: event_id, KeyType: HASH}]
+  State:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: bus-state
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: device_id, AttributeType: S}
+        - {AttributeName: event_type, AttributeType: S}
+      KeySchema:
+        - {AttributeName: device_id, KeyType: HASH}
+        - {AttributeName: event_type, KeyType: RANGE}
+  Rejected:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: bus-rejected
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: id, AttributeType: S}]
+      KeySchema: [{AttributeName: id, KeyType: HASH}]
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: "sts:AssumeRole"}]
+      Policies:
+        - PolicyName: bus-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ["sqs:GetQueueUrl", "sqs:GetQueueAttributes", "sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage"]
+                Resource: [!GetAtt Queue.Arn, !GetAtt Dlq.Arn]
+              - Effect: Allow
+                Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Scan"]
+                Resource: [!GetAtt Outcomes.Arn, !GetAtt State.Arn, !GetAtt Rejected.Arn]
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref Role]}
+  Firewall:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SSH and dashboard from my IP only
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref MyIp}
+        - {IpProtocol: tcp, FromPort: 8000, ToPort: 8000, CidrIp: !Ref MyIp}
+  Server:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref Ami
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      IamInstanceProfile: !Ref Profile
+      SecurityGroupIds: [!GetAtt Firewall.GroupId]
+      UserData: {"Fn::Base64": "#!/bin/bash\ndnf install -y python3-boto3\n"}
+Outputs:
+  PublicIp: {Value: !GetAtt Server.PublicIp}
